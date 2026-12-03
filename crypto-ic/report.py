@@ -109,7 +109,7 @@ def main():
     bal = next((float(r['balance']) for r in reversed(rows) if r.get('type') in ('heartbeat', 'closed')
                 and r.get('balance') is not None), start_bal)
 
-    print(f'\n=== {inst} — frozen v0.6 M15, 24/7, IC Markets demo (BTCUSD, magic 993515) ===')
+    print(f'\n=== {inst} - frozen v0.6 M15, 24/7, IC Markets demo (BTCUSD, magic 993515) ===')
     print(f'log {a.path}   events {len(rows)}{"  bad lines " + str(bad) if bad else ""}')
     if first:
         print(f'period {first:%Y-%m-%d %H:%M} .. {last:%Y-%m-%d %H:%M}Z  ({span:.1f} days)   '
@@ -137,6 +137,8 @@ def main():
     pos = open_position(rows)
     print('\nopen position: ' + ('none' if not pos else ', '.join(
         f"{p.get('side')} {p.get('lots')} @ {p.get('entry')} SL {p.get('sl')} TP {p.get('tp')}" for p in pos)))
+
+    up = min_lot_block(closed, span)
 
     print('\nfunnel')
     fun = Counter()
@@ -181,8 +183,36 @@ def main():
             print(f'\n(live view unavailable: {type(e).__name__} {e})')
 
     if a.json:
-        print('\n' + json.dumps(dict(instance=inst, balance=bal, pnl=bal - start_bal, **st), indent=1,
-                                default=float))
+        js = dict(st)
+        js['trades_pnl'] = js.pop('pnl', None)          # st's own pnl used to collide with the balance pnl
+        js.update(instance=inst, balance=bal, pnl=bal - start_bal, min_lot=up)
+        print('\n' + json.dumps(js, indent=1, default=float))
+
+
+def min_lot_block(closed, span):
+    """Trades placed at volume_min on the demo account (min_lot_upsized=true).  They stay in every
+    R total above; R keeps its meaning (P/L over the risk actually taken), while their $ size is
+    larger than the 0.5% plan, so they are listed with intended vs actual risk and the totals are
+    also shown without them."""
+    up = [r for r in closed if r.get('min_lot_upsized')]
+    if not up:
+        return dict(n=0)
+    rest = [r for r in closed if not r.get('min_lot_upsized')]
+    s_up, s_rest = stats(up, span), stats(rest, span)
+    print(f"\nmin-lot upsized trades (demo only; included in the R totals above): {s_up['n']}   "
+          f"total R {s_up['totR']:+.2f}   P/L ${s_up['pnl']:+,.2f}")
+    for r in up:
+        print(f"  {str(r.get('ts_utc'))[:16]} {(r.get('side') or ''):5} lots {r.get('lots')}  "
+              f"risk intended {float(r.get('intended_risk_pct') or 0):.2f}% "
+              f"actual {float(r.get('actual_risk_pct') or 0):.2f}%  "
+              f"R {float(r['result_R']):+.2f}  ${float(r.get('pnl_usd') or 0):+.2f}")
+    if s_rest['n']:
+        print(f"  without them: trades {s_rest['n']}   total R {s_rest['totR']:+.2f}   "
+              f"expectancy {s_rest['expR']:+.3f}R   P/L ${s_rest['pnl']:+,.2f}")
+    else:
+        print('  without them: no trades')
+    return dict(n=s_up['n'], totR=s_up['totR'], pnl=s_up['pnl'], rest_n=s_rest['n'],
+                rest_totR=s_rest.get('totR', 0.0), rest_pnl=s_rest.get('pnl', 0.0))
 
 
 if __name__ == '__main__':
