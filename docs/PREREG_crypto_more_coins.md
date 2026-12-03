@@ -101,6 +101,13 @@ positions do count toward the cap that a new coin sees. A new-coin signal blocke
 logged as `type=skipped`, `reason=corr_cap: ...` and does not consume the setup's bias. The
 backtest reports a pooled portfolio replay with this guard applied, for information only.
 
+## Clarification 2026-12-03, still before any new-coin result was seen
+
+The SL buffer line above says BUF_MIN "never binds" on BTC and ETH. That holds for the cfd arms
+only. On the taker arm the spread is 0, so the 0.30 floor does bind there: 0.0006% of the BTC price
+and 0.019% of the ETH price. The rule for new coins is unchanged (BUF_MIN 0 on every arm, so the
+taker-arm buffer of a new coin is 0); this note only corrects the description of BTC/ETH.
+
 ## What gets reported
 
 Per coin per arm: trades, win %, total R, expectancy R, profit factor, max drawdown R, trades per
