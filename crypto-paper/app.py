@@ -33,19 +33,62 @@ NY = ZoneInfo('America/New_York')
 GHANA = ZoneInfo('Africa/Accra')
 UTC = timezone.utc
 
-SYMBOLS = ('BTCUSDT', 'ETHUSDT')
+# Symbols and the instances each one runs.  BTC/ETH always run every PP.INSTANCES entry (the live
+# record).  New coins run only the arms that passed docs/PREREG_crypto_more_coins.md.
+# Override with CRYPTO_PAPER_SYMBOLS="BTCUSDT,ETHUSDT,SOLUSDT:cfd_v07A+cfd_v07C"; set it to
+# "BTCUSDT,ETHUSDT" to run the old two-coin bot.  Default = the coins/arms that passed
+# (docs/RESULTS_crypto_more_coins.md).
+DEFAULT_SYMBOLS = 'BTCUSDT,ETHUSDT,SOLUSDT:cfd_v07A+cfd_v07B,XRPUSDT:cfd_v07A+cfd_v07B'
+
+
+def parse_symbols(text):
+    """'SYM[:key+key],...' -> {SYM: tuple of PP.INSTANCES specs}.  Raises ValueError on an unknown
+    symbol/key or a legacy symbol given a reduced arm list."""
+    by_key = {s['key']: s for s in PP.INSTANCES}
+    out = {}
+    for part in (p.strip() for p in (text or '').split(',')):
+        if not part:
+            continue
+        sym, _, keys = part.partition(':')
+        sym = sym.strip().upper()
+        if sym not in PP.SPREAD_PX:
+            raise ValueError(f'{sym}: no cfd spread in paper.SPREAD_PX')
+        if sym in PP.LEGACY_SYMBOLS:
+            if keys:
+                raise ValueError(f'{sym} is the live record and always runs every instance')
+            out[sym] = tuple(PP.INSTANCES)
+            continue
+        names = [k.strip() for k in keys.split('+') if k.strip()] if keys else list(PP.NEW_COIN_KEYS)
+        bad = [k for k in names if k not in by_key or k not in PP.NEW_COIN_KEYS]
+        if bad:
+            raise ValueError(f'{sym}: unknown or legacy-only instance key(s) {bad}')
+        out[sym] = tuple(by_key[k] for k in PP.INSTANCES_ORDER if k in names)
+    for sym in PP.LEGACY_SYMBOLS:
+        out.setdefault(sym, tuple(PP.INSTANCES))
+    return out
+
+
+def stream_urls(symbols):
+    streams = '/'.join(f'{s.lower()}@kline_1m' for s in symbols)
+    return [
+        f'wss://stream.binance.com:9443/stream?streams={streams}',   # verified live 2026-11-20
+        f'wss://stream.binance.com:443/stream?streams={streams}',
+        'wss://stream.binance.com:9443/market/ws',                   # documented URL; 404 on spot -> probed fallback
+    ]
+
+
+SYMBOL_SPECS = parse_symbols(os.environ.get('CRYPTO_PAPER_SYMBOLS') or DEFAULT_SYMBOLS)
+SYMBOLS = tuple(SYMBOL_SPECS)
 STREAMS = '/'.join(f'{s.lower()}@kline_1m' for s in SYMBOLS)
-WS_URLS = [
-    f'wss://stream.binance.com:9443/stream?streams={STREAMS}',   # verified live 2026-11-20
-    f'wss://stream.binance.com:443/stream?streams={STREAMS}',
-    'wss://stream.binance.com:9443/market/ws',                   # documented URL; 404 on spot -> probed fallback
-]
+WS_URLS = stream_urls(SYMBOLS)
 REST = 'https://api.binance.com/api/v3/klines'
 
-EVENTS = os.path.join(BASE, 'events.jsonl')
-STATE = os.path.join(BASE, 'state.json')
-DATA = os.path.join(BASE, 'data')
+HOME = os.environ.get('CRYPTO_PAPER_DIR') or BASE        # events/state/data; tests and dry runs point it elsewhere
+EVENTS = os.path.join(HOME, 'events.jsonl')
+STATE = os.path.join(HOME, 'state.json')
+DATA = os.path.join(HOME, 'data')
 
+MAX_OPEN_PER_ARM = 2        # correlation guard for new coins (prereg); BTC/ETH are never blocked
 WARM_BARS = 46000           # 1m bars kept in memory (~32 days) -> 3000 M15 + 600 H1 + slack
 RISK_PCT = 0.005
 START_BAL = 10000.0
@@ -54,6 +97,7 @@ REST_POLL_S = 20
 STALE_S = 180
 CATCHUP_MAX_M15 = 96        # scan at most 1 day of missed M15 bars at boot
 BOOT_FILL_DAYS = 3
+NEW_COIN_WARM_DAYS = 32     # = WARM_BARS; detection needs the same history BTC/ETH run on
 
 
 def now():
@@ -151,9 +195,10 @@ def fun_line(c):
         return 'no M15 bars scanned (feed/warm-up)'
     s = f"{c['m15_bars']} M15 bars, {c.get('events', 0)} confirmation(s)"
     s += f", bias {c.get('bias_bars', 0)}/{c['m15_bars']} bars, zone live {c.get('zone_bars', 0)}, tapped {c.get('tap_bars', 0)}"
-    rej = [(k, c.get(k, 0)) for k in ('busy', 'day_stop', 'bias', 'r3_reject', 'gate', 'no_trigger', 'no_m1') if c.get(k)]
+    rej = [(k, c.get(k, 0)) for k in ('busy', 'day_stop', 'bias', 'r3_reject', 'corr_cap', 'gate', 'no_trigger', 'no_m1')
+           if c.get(k)]
     names = dict(busy='busy (position open)', day_stop='daily stop', bias='no H1 bias', r3_reject='R3 filter',
-                 gate='cost gate', no_trigger='R2 stop not triggered', no_m1='no entry bar')
+                 corr_cap='correlation cap', gate='cost gate', no_trigger='R2 stop not triggered', no_m1='no entry bar')
     if rej:
         s += ', ' + ', '.join(f'{n} {names[k]}' for k, n in rej)
     if c.get('signal') or c.get('filled') or c.get('closed'):
@@ -172,10 +217,11 @@ def fun_emit_due():
         return
     since = FUN['since']
     for sym in SYMBOLS:
-        for spec in PP.INSTANCES:
+        keys = FUNNEL_KEYS if sym in PP.LEGACY_SYMBOLS else FUNNEL_KEYS + ('corr_cap',)
+        for spec in SYMBOL_SPECS[sym]:
             inst = f"{sym}_{spec['key']}"
             c = FUN['counts'].get(inst, {})
-            full = {k: int(c.get(k, 0)) for k in FUNNEL_KEYS}
+            full = {k: int(c.get(k, 0)) for k in keys}
             ev_line(inst, 'funnel', symbol=sym, cost_model=spec['scen'], live=True, funnel=full,
                     period_start=since, period_end=b.isoformat(),
                     reason=(f'live funnel {pd.Timestamp(since):%m-%d %H:%M}-{b:%H:%M}Z: {fun_line(full)} | '
@@ -242,13 +288,35 @@ def load_state():
     st = json.load(open(STATE)) if os.path.exists(STATE) else {}
     for s in SYMBOLS:
         st.setdefault(s, {})
-        for spec in PP.INSTANCES:
+        for spec in SYMBOL_SPECS[s]:
             d = new_inst()
             d.update(spec)
             d.update(st[s].get(spec['key']) or {})
             d.update(scen=spec['scen'], arm=spec['arm'])
             st[s][spec['key']] = d
     return st
+
+
+def corr_block(st, sym, key, d):
+    """Correlation guard (docs/PREREG_crypto_more_coins.md).  For a NEW coin's signal on instance
+    `key` in direction d: blocked when MAX_OPEN_PER_ARM positions (open or pending) already exist on
+    that key across all symbols, or one already exists in the same direction.  BTC/ETH are never
+    blocked.  Returns the reason string, or None when the signal may proceed."""
+    if sym in PP.LEGACY_SYMBOLS:
+        return None
+    busy = []
+    for other, insts in st.items():
+        if other == sym or other not in SYMBOL_SPECS or not isinstance(insts, dict):
+            continue
+        pos = (insts.get(key) or {}).get('pos') if isinstance(insts.get(key), dict) else None
+        if pos:
+            busy.append((other, int(pos.get('d', 0))))
+    if len(busy) >= MAX_OPEN_PER_ARM:
+        return f'corr_cap: {len(busy)} open/pending on {key} ({", ".join(s for s, _ in busy)}) >= {MAX_OPEN_PER_ARM}'
+    same = [s for s, dd in busy if dd == d]
+    if same:
+        return f'corr_cap: {"long" if d == 1 else "short"} already open/pending on {key} ({", ".join(same)})'
+    return None
 
 
 def save_state(st):
@@ -260,9 +328,11 @@ def save_state(st):
 
 # ---------------- engine ----------------
 class Book:
-    def __init__(self, sym, st):
+    def __init__(self, sym, st, specs=None):
         self.sym = sym
         self.st = st
+        self.specs = tuple(specs or SYMBOL_SPECS.get(sym) or PP.INSTANCES)
+        self.dp = PP.px_decimals(sym)          # 2 for BTC/ETH, as before
         p = os.path.join(DATA, f'{sym}_m1.pkl')
         if os.path.exists(p):
             df = pd.read_pickle(p)
@@ -289,7 +359,7 @@ class Book:
             self.m1 = self.m1.iloc[-WARM_BARS:]
         self.last_bar = bar_ts
         self._det = {}          # the frame changed: drop the per-M15 detection cache
-        for spec in PP.INSTANCES:
+        for spec in self.specs:
             self.manage(spec['key'], bar_ts, o, h, l, c)
         if (int(bar_ts.value // 10**9) + 60) % 900 == 0:      # this bar closed an M15 period
             self.on_m15_close(bar_ts + pd.Timedelta(minutes=1))
@@ -338,24 +408,24 @@ class Book:
             fun(f'{self.sym}_{inst}', 'gate')
             ev_line(f'{self.sym}_{inst}', 'skipped', symbol=self.sym, cost_model=scen,
                     entry_type=pos['entry_type'], confirmation=pos['confirmation'],
-                    reason=f'invalid risk {risk:.2f} at fill')
+                    reason=f'invalid risk {risk:.{self.dp}f} at fill')
             return False
         if risk < pos['gate_min']:
             s['pos'] = None
             fun(f'{self.sym}_{inst}', 'gate')
             ev_line(f'{self.sym}_{inst}', 'skipped', symbol=self.sym, side='long' if d == 1 else 'short',
-                    entry=round(float(fill), 2), sl=round(float(pos['sl']), 2), rr=PP.RR, cost_model=scen,
+                    entry=round(float(fill), self.dp), sl=round(float(pos['sl']), self.dp), rr=PP.RR, cost_model=scen,
                     entry_type=pos['entry_type'], confirmation=pos['confirmation'],
                     bias_reason=pos['bias_reason'],
-                    reason=f'cost_gate: SL {risk:.2f} < {pos["gate_min"]:.2f}')
+                    reason=f'cost_gate: SL {risk:.{self.dp}f} < {pos["gate_min"]:.{self.dp}f}')
             return False
         pos.update(entry=float(fill), tp=float(fill + d * PP.RR * risk), risk_dist=float(risk),
                    risk_usd=float(RISK_PCT * s['balance']), comm_px=float(comm_frac * fill),
                    fill_ts=bar_ts.isoformat(), how=how)
         fun(f'{self.sym}_{inst}', 'filled')
         ev_line(f'{self.sym}_{inst}', 'filled', at=bar_ts, symbol=self.sym,
-                side='long' if d == 1 else 'short', entry=round(pos['entry'], 2),
-                sl=round(pos['sl'], 2), tp=round(pos['tp'], 2), rr=PP.RR,
+                side='long' if d == 1 else 'short', entry=round(pos['entry'], self.dp),
+                sl=round(pos['sl'], self.dp), tp=round(pos['tp'], self.dp), rr=PP.RR,
                 risk_usd=round(pos['risk_usd'], 2), balance=round(s['balance'], 2), cost_model=scen,
                 entry_type=pos['entry_type'], confirmation=pos['confirmation'],
                 bias_reason=pos['bias_reason'], reason=note)
@@ -375,7 +445,7 @@ class Book:
                     fun(f'{self.sym}_{inst}', 'no_trigger')
                     ev_line(f'{self.sym}_{inst}', 'skipped', symbol=self.sym, cost_model=scen,
                             entry_type=pos['entry_type'], confirmation=pos['confirmation'],
-                            reason=(f'r2_stop_not_triggered: stop {pos["stop_level"]:.2f} live '
+                            reason=(f'r2_stop_not_triggered: stop {pos["stop_level"]:.{self.dp}f} live '
                                     f'{PP.R2_VALID_BARS} M15 bars to {pos["stop_expiry"]}'))
                     s['pos'] = None
                     return
@@ -384,7 +454,7 @@ class Book:
                     return
                 fill = (max(trig, o) + sp) if d == 1 else (min(trig, o) - sp)
                 if not self._fill(s, inst, pos, fill, bar_ts, scen, comm_frac,
-                                  f'R2 stop entry triggered at {trig:.2f} (bar open {o:.2f}), spread {sp}',
+                                  f'R2 stop entry triggered at {trig:.{self.dp}f} (bar open {o:.{self.dp}f}), spread {sp}',
                                   how='stop'):
                     return
                 pos = s['pos']
@@ -426,16 +496,17 @@ class Book:
         s['pos'] = None
         fun(f'{self.sym}_{inst}', 'closed')
         ev_line(f'{self.sym}_{inst}', 'closed', at=bar_ts, symbol=self.sym,
-                side='long' if d == 1 else 'short', entry=round(entry, 2), sl=round(sl, 2), tp=round(tp, 2),
+                side='long' if d == 1 else 'short', entry=round(entry, self.dp), sl=round(sl, self.dp),
+                tp=round(tp, self.dp),
                 rr=PP.RR, risk_usd=round(pos['risk_usd'], 2), result_R=round(r, 4), pnl_usd=round(pnl, 2),
                 balance=round(s['balance'], 2), cost_model=scen, entry_type=pos['entry_type'],
                 confirmation=pos['confirmation'], bias_reason=pos['bias_reason'],
-                reason=(f'{how} exit={ex:.2f} entry_ts={pos["fill_ts"]} exit_ts={bar_ts} '
+                reason=(f'{how} exit={ex:.{self.dp}f} entry_ts={pos["fill_ts"]} exit_ts={bar_ts} '
                         f'day={s["day_trades"]}t/{s["day_losses"]}l'))
 
     def on_m15_close(self, m15_close):
         m15_close = to_utc(m15_close)
-        for spec in PP.INSTANCES:
+        for spec in self.specs:
             inst = spec['key']
             s = self.st[self.sym][inst]
             self.blank_day(s, (m15_close - pd.Timedelta(minutes=PP.TF)).strftime('%Y-%m-%d'))
@@ -496,6 +567,14 @@ class Book:
                         entry_type=e['type'], confirmation=e['kind'],
                         reason=f'r3_filter: {why}')
                 continue
+            capped = corr_block(self.st, self.sym, inst, int(e['d']))
+            if capped:
+                fun(f'{self.sym}_{inst}', 'corr_cap')
+                ev_line(f'{self.sym}_{inst}', 'skipped', symbol=self.sym, cost_model=scen,
+                        side='long' if e['d'] == 1 else 'short', sl=round(float(e['sl']), self.dp),
+                        entry_type=e['type'], confirmation=e['kind'],
+                        bias_reason=PP.bias_reason(BE[bi]), reason=capped)
+                continue
             used.add(key)
             consumed.add(n64(BE[bi]['ts']))
             pos = dict(sig_ts=to_utc(e['ts']).isoformat(), d=int(e['d']), entry=None,
@@ -508,16 +587,16 @@ class Book:
                 pos['stop_level'] = lvl
                 pos['stop_expiry'] = (to_utc(m15_close) + pd.Timedelta(
                     minutes=PP.R2_VALID_BARS * PP.TF)).isoformat()
-                extra = (f' | R2 stop {lvl:.2f} ({PP.R2_VALID_BARS} x M15, '
+                extra = (f' | R2 stop {lvl:.{self.dp}f} ({PP.R2_VALID_BARS} x M15, '
                          f'to {pos["stop_expiry"]})')
             s['pos'] = pos
             fun(f'{self.sym}_{inst}', 'signal')
             ev_line(f'{self.sym}_{inst}', 'signal', at=m15_close, symbol=self.sym,
-                    side='long' if e['d'] == 1 else 'short', sl=round(float(e['sl']), 2), rr=PP.RR,
+                    side='long' if e['d'] == 1 else 'short', sl=round(float(e['sl']), self.dp), rr=PP.RR,
                     cost_model=scen, entry_type=e['type'], confirmation=e['kind'],
                     bias_reason=s['pos']['bias_reason'],
                     reason=(f'M15 {e["type"]} {e["kind"]} confirmed at {m15_close}, '
-                            f'gate {e["gate_min"]:.2f}{extra}'))
+                            f'gate {e["gate_min"]:.{self.dp}f}{extra}'))
         cut = m15_naive - pd.Timedelta(days=2)
         s['consumed'] = sorted(str(pd.Timestamp(x)) for x in consumed if pd.Timestamp(x) > cut)[-200:]
         s['used'] = list(used)[-400:]
@@ -527,23 +606,23 @@ class Book:
         if self.last_bar is None:
             return
         newest = self.last_bar.floor('15min')               # last fully closed M15
-        for spec in PP.INSTANCES:
+        for spec in self.specs:
             s = self.st[self.sym][spec['key']]
             if s['last_m15_close'] is None:
                 s['last_m15_close'] = (newest - pd.Timedelta(minutes=15)).isoformat()
         start = max(pd.Timestamp(self.st[self.sym][spec['key']]['last_m15_close'])
-                    for spec in PP.INSTANCES)
+                    for spec in self.specs)
         missed = int((newest - start).total_seconds() // 900)
         if missed > CATCHUP_MAX_M15:
             log(f'{self.sym}: {missed} missed M15 bars > cap {CATCHUP_MAX_M15}, skipping to newest')
-            for spec in PP.INSTANCES:
+            for spec in self.specs:
                 self.st[self.sym][spec['key']]['last_m15_close'] = (newest - pd.Timedelta(minutes=15)).isoformat()
             return
         if missed > 0:
             log(f'{self.sym}: catching up {missed} M15 bars')
         t = start + pd.Timedelta(minutes=15)
         while t <= newest:
-            for spec in PP.INSTANCES:
+            for spec in self.specs:
                 s = self.st[self.sym][spec['key']]
                 if pd.Timestamp(s['last_m15_close']) < t:
                     self.scan(spec['key'], t)
@@ -552,6 +631,19 @@ class Book:
 
 
 # ---------------- feeds ----------------
+def route_msg(msg, books):
+    """Route one combined-stream kline message to its Book.  Returns the symbol for any kline
+    message (closed or not), None for non-kline frames; only closed bars of a known symbol are
+    ingested."""
+    k = (msg.get('data') or msg).get('k')
+    if not k:
+        return None
+    if k.get('x') and k['s'] in books:
+        books[k['s']].ingest(pd.Timestamp(int(k['t']), unit='ms', tz='UTC'), float(k['o']), float(k['h']),
+                             float(k['l']), float(k['c']), src='ws')
+    return k['s']
+
+
 async def ws_feed(books, status):
     import websockets
     while True:
@@ -562,13 +654,9 @@ async def ws_feed(books, status):
                     got = 0
                     while time.time() - t0 < 25:                     # verify data actually arrives
                         msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=25))
-                        k = (msg.get('data') or msg).get('k')
-                        if not k:
+                        if route_msg(msg, books) is None:
                             continue
                         got += 1
-                        if k.get('x') and k['s'] in books:
-                            books[k['s']].ingest(pd.Timestamp(int(k['t']), unit='ms', tz='UTC'), float(k['o']), float(k['h']),
-                                                 float(k['l']), float(k['c']), src='ws')
                         if got >= 2 and time.time() - t0 > 5:
                             break
                     if got == 0:
@@ -578,13 +666,9 @@ async def ws_feed(books, status):
                     log(f'ws connected {url}')
                     while True:
                         msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=120))
-                        k = (msg.get('data') or msg).get('k')
-                        if not k:
-                            continue
-                        status['last_ws'] = now().isoformat()
-                        if k.get('x') and k['s'] in books:
-                            books[k['s']].ingest(pd.Timestamp(int(k['t']), unit='ms', tz='UTC'), float(k['o']), float(k['h']),
-                                                 float(k['l']), float(k['c']), src='ws')
+                        if (msg.get('data') or msg).get('k'):
+                            status['last_ws'] = now().isoformat()
+                        route_msg(msg, books)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -618,7 +702,7 @@ async def heartbeat(books, status, startup_burst=2):
     while True:
         try:
             for sym, bk in books.items():
-                for spec in PP.INSTANCES:
+                for spec in bk.specs:
                     s = bk.st[sym][spec['key']]
                     bk.blank_day(s, now().strftime('%Y-%m-%d'))
                     pos = s.get('pos')
@@ -644,7 +728,9 @@ async def main():
         bk = Book(sym, st)
         log(f'{sym}: {len(bk.m1)} m1 bars, last={bk.last_bar}')
         if len(bk.m1) < 5000:
-            t0 = pd.Timestamp.now(tz='UTC').floor('min') - pd.Timedelta(days=BOOT_FILL_DAYS)
+            # a coin with no cache (first start after adding it) gets the full detection window
+            days = BOOT_FILL_DAYS if sym in PP.LEGACY_SYMBOLS else NEW_COIN_WARM_DAYS
+            t0 = pd.Timestamp.now(tz='UTC').floor('min') - pd.Timedelta(days=days)
             df = to_frame(fetch_range(sym, t0 - pd.Timedelta(minutes=1), pd.Timestamp.now(tz='UTC').floor('min')))
             bk.m1 = df[['o', 'h', 'l', 'c']].tail(WARM_BARS)
             bk.last_bar = bk.m1.index[-1] if len(bk.m1) else None

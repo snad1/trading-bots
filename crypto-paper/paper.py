@@ -41,7 +41,27 @@ MODE247 = True
 # ---------------- cost scenarios ----------------
 TAKER_FEE = 0.0005            # per side
 SLIP = 0.0001                 # per side
-SPREAD_PX = {'BTCUSDT': 7.0, 'ETHUSDT': 3.0}
+SPREAD_PX = {'BTCUSDT': 7.0, 'ETHUSDT': 3.0,
+             # docs/PREREG_crypto_more_coins.md: 0.10% of the 2026-12-03 price, 2 significant figures
+             'SOLUSDT': 0.068, 'XRPUSDT': 0.00087, 'BNBUSDT': 0.52, 'DOGEUSDT': 0.000056,
+             'AVAXUSDT': 0.0062, 'LINKUSDT': 0.0086, 'ADAUSDT': 0.00014, 'LTCUSDT': 0.040,
+             'DOTUSDT': 0.00064, 'TRXUSDT': 0.00028}
+# The frozen 0.30 SL-buffer floor is a gold price constant; it never binds on BTC/ETH (2 x spread is
+# larger) and would exceed the whole price of a sub-$1 coin, so new coins use 2 x spread alone.
+BUF_MIN_PX = {'BTCUSDT': BUF_MIN, 'ETHUSDT': BUF_MIN}
+LEGACY_SYMBOLS = ('BTCUSDT', 'ETHUSDT')
+
+
+def buf_min(symbol):
+    return BUF_MIN_PX.get(symbol, 0.0)
+
+
+def px_decimals(symbol):
+    """Decimals for logged prices: 2 for BTC/ETH (unchanged), enough for sub-dollar coins."""
+    sp = SPREAD_PX.get(symbol)
+    if symbol in LEGACY_SYMBOLS or sp is None:
+        return 2
+    return max(2, min(8, int(np.ceil(-np.log10(sp))) + 2))
 
 SCEN = {
     # comm_frac = round-trip commission+slippage as a fraction of price; spread_px = absolute ask-bid
@@ -74,6 +94,9 @@ ARM_KIND = {'A': 'control', 'B': 'stop', 'C': 'thrust'}
 # the new arms each get their own balance/state/log stream.  B and C run on cfd only.
 INSTANCES = ([dict(key=sc, scen=sc, arm=None) for sc in SCENARIOS]
              + [dict(key=f'cfd_v07{a}', scen='cfd', arm=a) for a in ('A', 'B', 'C')])
+INSTANCES_ORDER = tuple(s['key'] for s in INSTANCES)
+# new coins never get the legacy 'cfd' instance: it runs the same rules as cfd_v07A
+NEW_COIN_KEYS = ('taker', 'cfd_v07A', 'cfd_v07B', 'cfd_v07C')
 
 
 def arm_accept(arm, e):
@@ -242,7 +265,7 @@ def prepare_scenario(m1w, symbol, scen):
         for j, kind, ext_px in s['confs']:
             if kind not in CONFS:
                 continue
-            buf = max(2 * spr[j], BUF_MIN)
+            buf = max(2 * spr[j], buf_min(symbol))
             sl = (s['lo'] - buf) if s['d'] == 1 else (s['hi'] + buf)
             evs.append(dict(si=si, j=j, ts=bc[j], d=s['d'], kind=kind, type=s['type'],
                             sl=float(sl), spr=float(spr[j]), atr=float(P['atr'][j]),

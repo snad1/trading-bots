@@ -20,6 +20,21 @@ from datetime import datetime
 
 DEFAULT = '/opt/crypto-paper/events.jsonl'
 ARMS = ('v0.6', 'v0.7A', 'v0.7B', 'v0.7C')
+LEGACY_SYMBOLS = ('BTCUSDT', 'ETHUSDT')      # the sections above the per-coin block cover these only
+
+
+def tag_sources(rows):
+    """Mark each row r['_src'] = 'backfill' or 'live'.  Backfill rows carry source='backfill'
+    (newer backfills) or sit between a backfill_start and a backfill_done marker (older ones)."""
+    inside = False
+    for r in rows:
+        t = r.get('type')
+        if t == 'backfill_start':
+            inside = True
+        r['_src'] = 'backfill' if (inside or r.get('source') == 'backfill') else 'live'
+        if t == 'backfill_done':
+            inside = False
+    return rows
 
 
 def load(path):
@@ -86,15 +101,22 @@ def main():
         sys.exit(f'no log at {a.path}')
 
     rows, bad = load(a.path)
-    closed = [r for r in rows if r.get('type') == 'closed' and r.get('result_R') is not None]
-    if a.symbol:
-        closed = [r for r in closed if r.get('symbol') == a.symbol]
+    tag_sources(rows)
+    closed_all = [r for r in rows if r.get('type') == 'closed' and r.get('result_R') is not None]
     if a.scen:
-        closed = [r for r in closed if r.get('cost_model') == a.scen]
+        closed_all = [r for r in closed_all if r.get('cost_model') == a.scen]
     if a.arm:
-        closed = [r for r in closed if arm_of(r.get('instance')) == a.arm]
-    if not closed:
+        closed_all = [r for r in closed_all if arm_of(r.get('instance')) == a.arm]
+    if a.symbol:
+        closed_all = [r for r in closed_all if r.get('symbol') == a.symbol]
+    core_sym = (lambda s: s == a.symbol) if a.symbol else (lambda s: s in LEGACY_SYMBOLS)
+    closed = [r for r in closed_all if core_sym(r.get('symbol'))]
+    if not closed and not closed_all:
         sys.exit('no closed trades yet')
+    if not closed:
+        print('\n(no closed BTC/ETH trades for this filter)')
+        coin_block(rows, closed_all, a)
+        return
 
     ts = sorted(pd_ts(r['ts_utc']) for r in closed)
     span = max((max(ts) - min(ts)).total_seconds() / 86400.0, 1.0)
@@ -106,7 +128,7 @@ def main():
     seen = {(arm_of(r.get('instance')), r.get('symbol'), r.get('cost_model'))
             for r in rows if r.get('instance') and r.get('cost_model')}
     for k in seen - set(groups):
-        if a.symbol and k[1] != a.symbol:
+        if not core_sym(k[1]):
             continue
         if a.scen and k[2] != a.scen:
             continue
@@ -117,7 +139,7 @@ def main():
         groups[k].sort(key=lambda r: pd_ts(r['ts_utc']))
 
     out = {}
-    print('\n=== Crypto paper forward test — v0.6 live + v0.7 parallel arms '
+    print('\n=== Crypto paper forward test - v0.6 live + v0.7 parallel arms '
           '(frozen M15, 24/7, Binance spot) ===')
     print(f'log {a.path}   closed trades {len(closed)}   period {min(ts):%Y-%m-%d %H:%M} .. {max(ts):%Y-%m-%d %H:%M}'
           f'  ({span:.1f} days){"   bad lines " + str(bad) if bad else ""}')
@@ -165,15 +187,59 @@ def main():
     print('\nfunnel (events since first trade)')
     fun = defaultdict(Counter)
     for r in rows:
-        if r.get('type') in ('signal', 'filled', 'skipped', 'closed', 'funnel') and r.get('instance'):
+        if r.get('type') in ('signal', 'filled', 'skipped', 'closed', 'funnel') and r.get('instance') \
+                and (a.symbol or core_sym(r['instance'].split('_')[0])):
             reason = (r.get('reason') or '')
             tag = r['type'] if r['type'] != 'skipped' else 'skipped:' + reason.split(':')[0].split()[0]
             fun[r['instance']][tag] += 1
     for inst in sorted(fun, key=lambda i: (ARMS.index(arm_of(i)) if arm_of(i) in ARMS else 9, i)):
         print(f'  {inst:20} ' + '  '.join(f'{k}={v}' for k, v in sorted(fun[inst].items())))
 
+    out.update(coin_block(rows, closed_all, a))
     if a.json:
         print('\n' + json.dumps(out, indent=1, default=float))
+
+
+def coin_block(rows, closed_all, a):
+    """Per-coin block (every symbol, BTC/ETH included) plus the all-coins total, each split into
+    live and backfill trades.  Returns the stats for --json."""
+    out = {}
+    if not closed_all:
+        return out
+    ts = sorted(pd_ts(r['ts_utc']) for r in closed_all)
+    span = max((max(ts) - min(ts)).total_seconds() / 86400.0, 1.0)
+    syms = sorted({r.get('symbol') for r in closed_all if r.get('symbol')},
+                  key=lambda s: (s not in LEGACY_SYMBOLS, s))
+    print('\nper coin (all arms; live = traded by the running bot, backfill = replayed history)')
+    hdr = (f"{'symbol':9} {'src':8} {'n':>3} {'win%':>5} {'totR':>7} {'expR':>6} {'PF':>5} "
+           f"{'maxDD_R':>7} {'tr/mo':>6}  arms")
+    print(hdr)
+    print('-' * len(hdr))
+
+    def line(label, src, g):
+        st = stats(g, span)
+        arms = Counter(arm_of(r.get('instance')) for r in g)
+        print(f'{label:9} {src:8} {st["n"]:3d} {100*st["win"]:5.0f} {st["totR"]:7.2f} {st["expR"]:6.3f} '
+              f'{min(st["pf"], 99.0):5.2f} {st["maxddR"]:7.2f} {st["tpm"]:6.2f}  '
+              + ' '.join(f'{k}={v}' for k, v in sorted(arms.items())))
+        return st
+
+    for sym in syms:
+        for src in ('live', 'backfill'):
+            g = sorted((r for r in closed_all if r.get('symbol') == sym and r['_src'] == src),
+                       key=lambda r: pd_ts(r['ts_utc']))
+            if g:
+                out[f'coin_{sym}_{src}'] = line(sym, src, g)
+    for src in ('live', 'backfill'):
+        g = sorted((r for r in closed_all if r['_src'] == src), key=lambda r: pd_ts(r['ts_utc']))
+        if g:
+            out[f'total_{src}'] = line('TOTAL', src, g)
+    caps = Counter(r.get('instance') for r in rows
+                   if r.get('type') == 'skipped' and str(r.get('reason') or '').startswith('corr_cap')
+                   and (not a.symbol or r.get('symbol') == a.symbol))
+    if caps:
+        print('skipped by the correlation cap: ' + '  '.join(f'{k}={v}' for k, v in sorted(caps.items())))
+    return out
 
 
 def pd_ts(s):
