@@ -94,6 +94,9 @@ ARM_KIND = {'A': 'control', 'B': 'stop', 'C': 'thrust'}
 # the new arms each get their own balance/state/log stream.  B and C run on cfd only.
 INSTANCES = ([dict(key=sc, scen=sc, arm=None) for sc in SCENARIOS]
              + [dict(key=f'cfd_v07{a}', scen='cfd', arm=a) for a in ('A', 'B', 'C')])
+INSTANCES_ORDER = tuple(s['key'] for s in INSTANCES)
+# new coins never get the legacy 'cfd' instance: it runs the same rules as cfd_v07A
+NEW_COIN_KEYS = ('taker', 'cfd_v07A', 'cfd_v07B', 'cfd_v07C')
 
 
 def arm_accept(arm, e):

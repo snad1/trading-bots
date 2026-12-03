@@ -1,0 +1,183 @@
+{
+ "BTCUSDT": {
+  "taker": {
+   "balance": 9946.93011083553,
+   "day": "2026-12-03",
+   "day_trades": 1,
+   "day_losses": 1,
+   "pos": null,
+   "last_m15_close": "2026-12-03T17:45:00+00:00",
+   "used": [
+    "OBC|2026-12-03 12:15:00|-1"
+   ],
+   "consumed": [
+    "2026-12-03 05:00:00"
+   ],
+   "key": "taker",
+   "scen": "taker",
+   "arm": null
+  },
+  "cfd": {
+   "balance": 9849.280969966094,
+   "day": "2026-12-03",
+   "day_trades": 1,
+   "day_losses": 1,
+   "pos": null,
+   "last_m15_close": "2026-12-03T17:45:00+00:00",
+   "used": [
+    "OBC|2026-12-03 12:15:00|-1"
+   ],
+   "consumed": [
+    "2026-12-03 05:00:00"
+   ],
+   "key": "cfd",
+   "scen": "cfd",
+   "arm": null
+  },
+  "cfd_v07A": {
+   "balance": 9898.77484418703,
+   "day": "2026-12-03",
+   "day_trades": 1,
+   "day_losses": 1,
+   "pos": null,
+   "last_m15_close": "2026-12-03T17:45:00+00:00",
+   "used": [
+    "OBC|2026-12-03 12:15:00|-1"
+   ],
+   "consumed": [
+    "2026-12-03 05:00:00"
+   ],
+   "key": "cfd_v07A",
+   "scen": "cfd",
+   "arm": "A"
+  },
+  "cfd_v07B": {
+   "balance": 9948.51743134375,
+   "day": "2026-12-03",
+   "day_trades": 1,
+   "day_losses": 1,
+   "pos": null,
+   "last_m15_close": "2026-12-03T17:45:00+00:00",
+   "used": [
+    "OBC|2026-12-03 12:15:00|-1"
+   ],
+   "consumed": [
+    "2026-12-03 05:00:00"
+   ],
+   "key": "cfd_v07B",
+   "scen": "cfd",
+   "arm": "B"
+  },
+  "cfd_v07C": {
+   "balance": 9998.50998125,
+   "day": "2026-12-03",
+   "day_trades": 0,
+   "day_losses": 0,
+   "pos": null,
+   "last_m15_close": "2026-12-03T17:45:00+00:00",
+   "used": [
+    "OBC|2026-12-03 12:15:00|-1"
+   ],
+   "consumed": [],
+   "key": "cfd_v07C",
+   "scen": "cfd",
+   "arm": "C"
+  }
+ },
+ "ETHUSDT": {
+  "taker": {
+   "balance": 10085.83020777916,
+   "day": "2026-12-03",
+   "day_trades": 0,
+   "day_losses": 0,
+   "pos": null,
+   "last_m15_close": "2026-12-03T17:45:00+00:00",
+   "used": [
+    "OBC|2026-11-26 00:15:00|1",
+    "OBC|2026-11-27 05:15:00|1",
+    "OBC|2026-12-03 12:15:00|-1"
+   ],
+   "consumed": [
+    "2026-12-03 08:00:00"
+   ],
+   "key": "taker",
+   "scen": "taker",
+   "arm": null
+  },
+  "cfd": {
+   "balance": 10099.25,
+   "day": "2026-12-03",
+   "day_trades": 0,
+   "day_losses": 0,
+   "pos": null,
+   "last_m15_close": "2026-12-03T17:45:00+00:00",
+   "used": [
+    "OBC|2026-11-26 00:15:00|1",
+    "OBC|2026-11-27 05:15:00|1",
+    "OBC|2026-12-03 12:15:00|-1"
+   ],
+   "consumed": [
+    "2026-12-03 08:00:00"
+   ],
+   "key": "cfd",
+   "scen": "cfd",
+   "arm": null
+  },
+  "cfd_v07A": {
+   "balance": 10099.25,
+   "day": "2026-12-03",
+   "day_trades": 0,
+   "day_losses": 0,
+   "pos": null,
+   "last_m15_close": "2026-12-03T17:45:00+00:00",
+   "used": [
+    "OBC|2026-11-26 00:15:00|1",
+    "OBC|2026-11-27 05:15:00|1",
+    "OBC|2026-12-03 12:15:00|-1"
+   ],
+   "consumed": [
+    "2026-12-03 08:00:00"
+   ],
+   "key": "cfd_v07A",
+   "scen": "cfd",
+   "arm": "A"
+  },
+  "cfd_v07B": {
+   "balance": 9850.74875,
+   "day": "2026-12-03",
+   "day_trades": 0,
+   "day_losses": 0,
+   "pos": null,
+   "last_m15_close": "2026-12-03T17:45:00+00:00",
+   "used": [
+    "OBC|2026-11-26 00:15:00|1",
+    "OBC|2026-11-27 05:15:00|1",
+    "OBC|2026-12-03 12:15:00|-1"
+   ],
+   "consumed": [
+    "2026-12-03 08:00:00"
+   ],
+   "key": "cfd_v07B",
+   "scen": "cfd",
+   "arm": "B"
+  },
+  "cfd_v07C": {
+   "balance": 10150.0,
+   "day": "2026-12-03",
+   "day_trades": 0,
+   "day_losses": 0,
+   "pos": null,
+   "last_m15_close": "2026-12-03T17:45:00+00:00",
+   "used": [
+    "OBC|2026-11-26 00:15:00|1",
+    "OBC|2026-11-27 05:15:00|1",
+    "OBC|2026-12-03 09:30:00|-1",
+    "OBC|2026-12-03 12:15:00|-1"
+   ],
+   "consumed": [],
+   "key": "cfd_v07C",
+   "scen": "cfd",
+   "arm": "C"
+  }
+ }
+}
