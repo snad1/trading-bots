@@ -7,3 +7,8 @@ __pycache__/
 replay_*
 funnel_live.json
 *creds*
+venv/
+crypto-paper/data/
+crypto-paper/report_latest.txt
+backup_*/
+*.pkl
