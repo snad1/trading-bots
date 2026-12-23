@@ -6,7 +6,12 @@ XAUUSD_V5_M15 adds the v0.6 wick-rejection confirmation (engulf/star/wick); FX i
 Run: wine python.exe smc_bot.py [--dry-run] [--replay-days N] [--replay-v5-days N [--replay-out FILE.csv]]
      wine python.exe smc_bot.py --explain-day YYYY-MM-DD   ('why no trade' funnel per window, read-only)
 Diagnostics (2026-11-23): after each window (London 05:00 NY, NY AM 11:00 NY) one `session_summary` event per
-instance (smc_diag.py; read-only recompute + this bot's own log; never alters a decision)."""
+instance (smc_diag.py; read-only recompute + this bot's own log; never alters a decision).
+Min lot on DEMO (all instances, both sizing paths): when 0.5% risk sizes below volume_min, a DEMO account
+(trade_mode checked at the order) places volume_min if its real risk is <= MAX_MINLOT_RISK_PCT (2.0%) of the
+balance; order/fill/close events carry min_lot_upsized, intended_risk_pct and actual_risk_pct, and risk_usd is
+the risk actually taken, so result_R keeps its meaning. Any other account skips exactly as before.
+Env: SMC_MIN_LOT_ON_DEMO=0 turns it off, SMC_MAX_MINLOT_RISK_PCT sets the cap."""
 import sys, os, json, time, math, argparse, traceback
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -37,6 +42,47 @@ FIELDS = ['symbol', 'side', 'sweep_level', 'choch_level', 'fvg_low', 'fvg_high',
 
 
 DISCONNECT_ALERT_S = 15 * 60
+# Min-lot upsizing (DEMO accounts only), same rule as crypto-ic/bot.py.
+MIN_LOT_ON_DEMO = os.environ.get('SMC_MIN_LOT_ON_DEMO', '1') != '0'
+MAX_MINLOT_RISK_PCT = float(os.environ.get('SMC_MAX_MINLOT_RISK_PCT', '2.0'))
+UPSIZE_FLAGS = ('min_lot_upsized', 'intended_risk_pct', 'actual_risk_pct')
+
+
+def lot_risk_usd(si, stop_dist, lots):
+    """$ risk of `lots` at `stop_dist`: contract-based, cross-checked with tick value, larger taken."""
+    by_contract = stop_dist * float(si.trade_contract_size) * lots
+    by_tick = (stop_dist * float(si.trade_tick_value) / float(si.trade_tick_size) * lots
+               if si.trade_tick_size else 0.0)
+    return max(by_contract, by_tick)
+
+
+def min_lot_upsize(ai, si, stop_dist, balance, intended_usd, enabled=None, cap_pct=None):
+    """Decide whether a risk-sized lot below volume_min may be raised to volume_min.
+
+    Allowed only on a DEMO account (ai.trade_mode == ACCOUNT_TRADE_MODE_DEMO) and only when the
+    real risk of volume_min (rounded up to volume_step, see lot_risk_usd) is at most cap_pct % of
+    the balance. Returns (lots, info) with lots=None when the trade must be skipped; info holds the
+    risk figures for the event log and 'why' for a skip."""
+    enabled = MIN_LOT_ON_DEMO if enabled is None else enabled
+    cap_pct = MAX_MINLOT_RISK_PCT if cap_pct is None else cap_pct
+    if not enabled or ai is None or ai.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+        return None, dict(why='not_demo' if enabled else 'disabled')
+    step = float(si.volume_step) or 0.01
+    dec = max(0, -math.floor(math.log10(step))) if step < 1 else 0
+    lots = round(math.ceil(float(si.volume_min) / step - 1e-9) * step, dec)
+    actual_usd = lot_risk_usd(si, stop_dist, lots)
+    info = dict(min_lot_upsized=True, intended_risk_pct=round(100.0 * intended_usd / balance, 3),
+                actual_risk_pct=round(100.0 * actual_usd / balance, 3), intended_risk_usd=round(intended_usd, 2),
+                actual_risk_usd=round(actual_usd, 2), max_minlot_risk_pct=cap_pct)
+    if actual_usd > cap_pct / 100.0 * balance:
+        info.update(min_lot_upsized=False, why='over_cap')
+        return None, info
+    return lots, info
+
+
+def upsize_note(upsized):
+    return (f" MIN-LOT DEMO upsize: intended {upsized['intended_risk_pct']:.2f}% "
+            f"actual {upsized['actual_risk_pct']:.2f}%") if upsized else ''
 
 
 def account_problem(ai, login, server, demo_mode):
@@ -177,13 +223,14 @@ class Bot:
             inst = magics.get(d.magic) or (meta or {}).get('instance')
             if inst is None: continue
             self.st['deals'].append(d.ticket)
+            flag = {k: meta[k] for k in UPSIZE_FLAGS if (meta or {}).get('min_lot_upsized') and k in meta}
             bal = mt5.account_info().balance
             side = 'long' if d.type == mt5.DEAL_TYPE_BUY else 'short'
             if d.entry == mt5.DEAL_ENTRY_IN:
                 self.day(inst)['trades'] += 1
                 self.ev('filled', inst, symbol=d.symbol, side=side, entry=d.price, lots=d.volume,
                         sl=(meta or {}).get('sl'), tp=(meta or {}).get('tp'), risk_usd=(meta or {}).get('risk_usd'),
-                        balance=bal, reason=f'deal={d.ticket} position={d.position_id}')
+                        balance=bal, reason=f'deal={d.ticket} position={d.position_id}', **flag)
             elif d.entry in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_OUT_BY):
                 pnl = d.profit + d.commission + d.swap + getattr(d, 'fee', 0.0)
                 rusd = (meta or {}).get('risk_usd')
@@ -192,7 +239,7 @@ class Bot:
                 why = {mt5.DEAL_REASON_SL: 'SL', mt5.DEAL_REASON_TP: 'TP'}.get(d.reason, d.comment or 'manual/flat')
                 self.ev('closed', inst, symbol=d.symbol, side='long' if side == 'short' else 'short', entry=(meta or {}).get('entry'),
                         sl=(meta or {}).get('sl'), tp=(meta or {}).get('tp'), lots=d.volume, risk_usd=rusd,
-                        result_R=R, pnl_usd=pnl, balance=bal, reason=f'{why} exit={d.price} position={d.position_id}')
+                        result_R=R, pnl_usd=pnl, balance=bal, reason=f'{why} exit={d.price} position={d.position_id}', **flag)
         self.save()
 
     # ---------- housekeeping each loop ----------
@@ -236,12 +283,26 @@ class Bot:
             self.ev('skipped', inst, **base, reason='signal stale (>1 bar old)'); return
         self.place(inst, c, s['d'], p, base)
 
+    def below_min(self, inst, base, ai, si, stop_dist, lots, risk_usd):
+        """Risk-sized `lots` < volume_min: (volume_min, info) when min_lot_upsize allows it, else
+        (None, None) after logging the skip. Non-demo accounts keep the old skip line unchanged."""
+        up, info = min_lot_upsize(ai, si, stop_dist, ai.balance, risk_usd)
+        if up is not None:
+            return up, info
+        why = f'lot {lots} < min {si.volume_min}'
+        extra = {}
+        if info.get('why') == 'over_cap':
+            why += f'; min lot would risk {info["actual_risk_pct"]:.2f}% > cap {info["max_minlot_risk_pct"]:.2f}%'
+            extra = {k: info[k] for k in ('intended_risk_pct', 'actual_risk_pct')}
+        self.ev('skipped', inst, **base, reason=why, **extra)
+        return None, None
+
     def place(self, inst, c, d, p, base):
         magic = c['magic']
         si = mt5.symbol_info(c['symbol']); tk = mt5.symbol_info_tick(c['symbol']); dg = si.digits
         spread = tk.ask - tk.bid
         if p['risk'] < 5 * spread: self.ev('skipped', inst, **base, reason=f'cost gate: SL dist {p["risk"]:.2f} < 5x live spread {spread:.2f}'); return
-        bal = mt5.account_info().balance; risk_usd = bal * RISK_PCT
+        ai = mt5.account_info(); bal = ai.balance; risk_usd = bal * RISK_PCT
         # SIZING FIX 2026-11-20: tick_value/tick_size is unreliable on this feed (XAUUSD reports
         # tick_value=0.1 / tick_size=0.01 => $10 per $1 per lot, but the real contract is 100oz =>
         # $100 per $1 per lot, i.e. lots came out 10x too big). Money per 1.0 price move per lot is
@@ -254,7 +315,11 @@ class Bot:
                            f'-> using contract-based (ratio {per_lot/tv_per_lot:.2f})')
         lots = math.floor(risk_usd / per_lot / si.volume_step + 1e-9) * si.volume_step
         lots = round(min(lots, si.volume_max), 2)
-        if lots < si.volume_min: self.ev('skipped', inst, **base, reason=f'lot {lots} < min {si.volume_min}'); return
+        upsized = {}
+        if lots < si.volume_min:
+            lots, upsized = self.below_min(inst, base, ai, si, p['risk'], lots, risk_usd)
+            if lots is None: return
+            risk_usd = upsized['actual_risk_usd']          # R = P/L over the risk actually taken
         entry, sl, tp = round(p['entry'], dg), round(p['sl'], dg), round(p['tp'], dg)
         d = d; market = (d == 1 and tk.ask <= entry) or (d == -1 and tk.bid >= entry)
         exp_utc = pd.Timestamp(p['expiry']).tz_localize('UTC')
@@ -283,10 +348,11 @@ class Bot:
                     reason=f'order_send {getattr(r, "retcode", None)} {getattr(r, "comment", "")} {mt5.last_error()}'); return
         tick = r.order
         self.st['orders'][str(tick)] = dict(instance=inst, d=d, entry=entry, sl=sl, tp=tp, lots=lots, risk_usd=risk_usd,
-                                            expiry_utc=exp_utc.isoformat(), placed_utc=datetime.now(UTC).isoformat())
+                                            expiry_utc=exp_utc.isoformat(), placed_utc=datetime.now(UTC).isoformat(), **upsized)
         self.save()
         self.ev('order_placed', inst, **{**base, 'entry': entry, 'sl': sl, 'tp': tp}, lots=lots, risk_usd=risk_usd, balance=bal,
-                reason=f'{"market" if market else "limit"} ticket={tick} expiry_utc={exp_utc.isoformat()}')
+                reason=f'{"market" if market else "limit"} ticket={tick} expiry_utc={exp_utc.isoformat()}' + upsize_note(upsized),
+                **upsized)
 
     # ---------- v0.5 (engine_v05 via smc_live_v05) ----------
     def rates(self, symbol, timeframe, n):
@@ -360,7 +426,7 @@ class Bot:
     def place_v5(self, inst, c, ch, base):
         sym = c['symbol']; d = 1 if base['side'] == 'long' else -1
         si = mt5.symbol_info(sym); tk = mt5.symbol_info_tick(sym); dg = si.digits
-        bal = mt5.account_info().balance; risk_usd = bal * RISK_PCT
+        ai = mt5.account_info(); bal = ai.balance; risk_usd = bal * RISK_PCT
         price = tk.ask if d == 1 else tk.bid
         sl = round(ch['sl'], dg); risk = d * (price - sl)
         spr = max(ch['spr'], tk.ask - tk.bid)
@@ -370,7 +436,10 @@ class Bot:
         per_lot = risk * si.trade_tick_value / si.trade_tick_size
         lots = math.floor(risk_usd / per_lot / si.volume_step + 1e-9) * si.volume_step
         lots = round(min(lots, si.volume_max), 2)
-        if lots < si.volume_min: self.ev('skipped', inst, **base, reason=f'lot {lots} < min {si.volume_min}'); return
+        upsized = {}
+        if lots < si.volume_min:
+            lots, upsized = self.below_min(inst, base, ai, si, risk, lots, risk_usd)
+            if lots is None: return
         req = dict(action=mt5.TRADE_ACTION_DEAL, symbol=sym, volume=lots, type=mt5.ORDER_TYPE_BUY if d == 1 else mt5.ORDER_TYPE_SELL,
                    price=price, sl=sl, tp=tp, deviation=20, magic=c['magic'], comment=f'smc v05 {sym}', type_time=mt5.ORDER_TIME_GTC)
         chk = None
@@ -394,12 +463,14 @@ class Bot:
                 m = mt5.order_send(dict(action=mt5.TRADE_ACTION_SLTP, symbol=sym, position=p.ticket, sl=sl, tp=tp_f, magic=c['magic']))
                 if m is not None and m.retcode == mt5.TRADE_RETCODE_DONE: tp = tp_f
         risk_usd_act = d * (fill - sl) * lots * si.trade_tick_value / si.trade_tick_size
+        if upsized:                                                       # same contract/tick cross-check as the cap
+            risk_usd_act = lot_risk_usd(si, d * (fill - sl), lots)
         self.st['orders'][str(r.order)] = dict(instance=inst, d=d, entry=fill, sl=sl, tp=tp, lots=lots, risk_usd=risk_usd_act,
-                                               placed_utc=datetime.now(UTC).isoformat(), model='v0.5')
+                                               placed_utc=datetime.now(UTC).isoformat(), model='v0.5', **upsized)
         self.save()
         self.ev('order_placed', inst, **{**base, 'entry': fill, 'sl': sl, 'tp': tp}, rr=L5.V.RR, lots=lots, risk_usd=risk_usd_act,
                 balance=bal, order_kind='market', reason=f"market {'IOC' if req['type_filling'] == mt5.ORDER_FILLING_IOC else 'FOK'} "
-                f"ticket={r.order} deal={r.deal}")
+                f"ticket={r.order} deal={r.deal}" + upsize_note(upsized), **upsized)
 
     # ---------- diagnostics: READ-ONLY (own state file, no order/state calls) ----------
     def _m1_until(self, we_utc, symbol='XAUUSD', n=HIST_M1):
@@ -504,7 +575,8 @@ class Bot:
     def run(self):
         self.connect()
         self.ev('heartbeat', reason=f'start dry_run={self.dry} configs={ {k: v["cfg"] for k, v in L.CONFIGS.items()} } '
-                f'v05={ {k: (v["magic"], v.get("label", ""), "K=%s sl=%s 3R" % (v["K"], v["sl"]), "confs=" + "/".join(v.get("confirmations", L5.CONFS)), "tested" if v["tested"] else "UNTESTED EXTENSION") for k, v in L5.CONFIGS.items()} }',
+                f'v05={ {k: (v["magic"], v.get("label", ""), "K=%s sl=%s 3R" % (v["K"], v["sl"]), "confs=" + "/".join(v.get("confirmations", L5.CONFS)), "tested" if v["tested"] else "UNTESTED EXTENSION") for k, v in L5.CONFIGS.items()} } '
+                f'risk={RISK_PCT:.1%} min_lot_on_demo={MIN_LOT_ON_DEMO} max_minlot_risk={MAX_MINLOT_RISK_PCT:.2f}%',
                 balance=mt5.account_info().balance)
         while True:
             try:
